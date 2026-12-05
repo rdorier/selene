@@ -1,0 +1,62 @@
+image: "rust:latest"
+
+variables:
+  # removes a lot of compiler warnings as the project is incrementally built
+  # treat compiler warnings as errors (in clippy, when running tests, etc.)
+  RUSTFLAGS: -A dead_code -A unused -D warnings
+  MINIMUN_COVERAGE: 90
+
+stages: # List of stages for jobs, and their order of execution
+  - test
+
+unit-test-job: # This job runs in the test stage.
+  stage: test
+  script:
+    - cargo test --locked --workspace --verbose
+  rules:
+    - if: "$CI_MERGE_REQUEST_ID"
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+coverage:
+  stage: test
+  needs: ["unit-test-job"]
+  script:
+    - apt-get update && apt-get install -yqq --no-install-recommends python3-pip python3-setuptools lcov
+    - rustup component add llvm-tools-preview
+    # launch test to generate files that will be consummed by grcov
+    - RUSTFLAGS='-Cinstrument-coverage' LLVM_PROFILE_FILE='target/cargo-test-%p-%m.profraw' cargo test
+    # generate html report
+    - cargo install grcov
+    - grcov . --binary-path ./target/debug/deps/ -s . -t html --branch --ignore-not-existing --ignore "*cargo*" --ignore "*main*" -o ./coverage/
+    # generate cobertura report for gitlab integration
+    - python3 -m pip config set global.break-system-packages true # todo : use venv instead
+    - pip3 install lcov_cobertura
+    - grcov . --binary-path ./target/debug/deps/ -s . -t lcov --llvm --branch --ignore-not-existing --ignore "*cargo*" --ignore "*main*" -o coverage.lcov
+    - lcov --summary coverage.lcov
+    - lcov_cobertura coverage.lcov
+  coverage: '/\s*lines\.*:\s*([\d\.]+%)/'
+  artifacts:
+    paths:
+      - "coverage"
+    reports:
+      coverage_report:
+        coverage_format: cobertura
+        path: coverage.xml
+  rules:
+    - if: "$CI_MERGE_REQUEST_ID"
+    - if: '$CI_COMMIT_BRANCH == "main"'
+
+coverage-min-rate:
+  stage: test
+  needs: ["coverage"]
+  before_script:
+    - apt-get update && apt-get install jq -y
+    - apt-get install bc
+  script:
+    - jsonStr="$(cat coverage/coverage.json)" # read coverage json
+    - coverage="$(echo $jsonStr | jq .message | sed 's/%//g')" # extract coverage value
+    - coverage=$(echo "$coverage" | tr -d '[:space:]")') # clean variable from extra characters like quotes
+    - if (( $(echo "$coverage < $MINIMUN_COVERAGE" |bc -l) )) ; then echo "$coverage% of code coverage below threshold of $MINIMUN_COVERAGE%" && exit 1 ; else exit 0 ; fi
+  rules:
+    - if: "$CI_MERGE_REQUEST_ID"
+    - if: '$CI_COMMIT_BRANCH == "main"'
